@@ -1,0 +1,1224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
+<title>The Train Game</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #000; touch-action: none; }
+canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="gc"></canvas>
+<script>
+// ============================================================
+//  THE TRAIN GAME — Single-page 2D top-down train game
+// ============================================================
+
+const canvas = document.getElementById('gc');
+const ctx = canvas.getContext('2d');
+
+// ---- Resize ----
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---- Globals ----
+const W = () => canvas.width;
+const H = () => canvas.height;
+const TILE = 40;
+
+// ---- State Machine ----
+const STATE = { START: 0, LOADING: 1, PLAY: 2, GAMEOVER: 3, VICTORY: 4, SHOP: 5, LEVELSELECT: 6 };
+let state = STATE.START;
+let loadTimer = 0;
+
+// ---- Game Variables ----
+let coins = 0;
+let currentLevel = 1;
+let passengersPickedUp = 0;
+let passengersNeeded = 2;
+let maxLevel = 21;
+let highestUnlocked = 1;
+
+function getPassengersNeeded(lv) {
+  if (lv === 1) return 2;
+  if (lv === 2) return 10;
+  if (lv === 3) return 30;
+  return Math.floor(30 + (lv - 3) * 18);
+}
+
+// ---- Train Types ----
+const TRAINS = [
+  { name: 'Steam Train', cost: 0, headColor: '#333', bodyColor: '#555', roofColor: '#222', smoke: true },
+  { name: 'Orange Train', cost: 200, headColor: '#E67E22', bodyColor: '#F39C12', roofColor: '#D35400', smoke: false },
+  { name: 'Blue HSR', cost: 500, headColor: '#2980B9', bodyColor: '#3498DB', roofColor: '#1F618D', smoke: false },
+  { name: 'Red Shinkansen', cost: 500, headColor: '#C0392B', bodyColor: '#E74C3C', roofColor: '#922B21', smoke: false },
+  { name: 'Green Shinkansen', cost: 1000, headColor: '#27AE60', bodyColor: '#2ECC71', roofColor: '#1E8449', smoke: false },
+  { name: 'Purple Shinkansen', cost: 1300, headColor: '#8E44AD', bodyColor: '#9B59B6', roofColor: '#6C3483', smoke: false },
+];
+let ownedTrains = [true, false, false, false, false, false];
+let selectedTrain = 0;
+
+// ---- Train (Snake) ----
+let trainHead = { x: 0, y: 0, angle: 0 };
+let pathHistory = [];
+let bodySegments = [];
+let segmentSpacing = 38;
+let trainSpeed = 3;
+let isDragging = false;
+let dragTarget = { x: 0, y: 0 };
+
+// ---- Camera ----
+let camera = { x: 0, y: 0 };
+
+// ---- Map ----
+let mapW = 2400, mapH = 2400;
+
+// ---- Smoke Particles ----
+let smokeParticles = [];
+
+// ---- Environment ----
+let stations = [];
+let houses = [];
+let trees = [];
+let roads = [];       // horizontal/vertical road strips
+let movingCars = [];
+let crossings = [];
+let bridges = [];
+let basketballCourts = [];
+
+// ---- Passengers ----
+let passengers = [];
+
+// ---- UI Buttons (screen space) ----
+let buttons = [];
+
+// ---- Input ----
+let mouseX = 0, mouseY = 0;
+let mouseDown = false;
+
+canvas.addEventListener('mousedown', e => { mouseDown = true; updateMouse(e); handleClick(e.clientX, e.clientY); });
+canvas.addEventListener('mousemove', e => { updateMouse(e); });
+canvas.addEventListener('mouseup', () => { mouseDown = false; isDragging = false; });
+canvas.addEventListener('touchstart', e => { e.preventDefault(); mouseDown = true; const t = e.touches[0]; updateMouseXY(t.clientX, t.clientY); handleClick(t.clientX, t.clientY); }, { passive: false });
+canvas.addEventListener('touchmove', e => { e.preventDefault(); const t = e.touches[0]; updateMouseXY(t.clientX, t.clientY); }, { passive: false });
+canvas.addEventListener('touchend', e => { e.preventDefault(); mouseDown = false; isDragging = false; }, { passive: false });
+
+function updateMouse(e) { updateMouseXY(e.clientX, e.clientY); }
+function updateMouseXY(x, y) {
+  mouseX = x; mouseY = y;
+  if (mouseDown && state === STATE.PLAY) {
+    isDragging = true;
+    dragTarget.x = x + camera.x;
+    dragTarget.y = y + camera.y;
+  }
+}
+
+// ---- Button System ----
+function addButton(label, x, y, w, h, cb, opts = {}) {
+  buttons.push({ label, x, y, w, h, cb, color: opts.color || '#E74C3C', textColor: opts.textColor || '#fff', fontSize: opts.fontSize || 20, visible: opts.visible !== undefined ? opts.visible : true, id: opts.id || '' });
+}
+
+function handleClick(cx, cy) {
+  for (let b of buttons) {
+    if (!b.visible) continue;
+    if (cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) {
+      b.cb();
+      return;
+    }
+  }
+}
+
+function drawButtons() {
+  for (let b of buttons) {
+    if (!b.visible) continue;
+    ctx.fillStyle = b.color;
+    roundRect(ctx, b.x, b.y, b.w, b.h, 8);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+    ctx.lineWidth = 2;
+    roundRect(ctx, b.x, b.y, b.w, b.h, 8);
+    ctx.stroke();
+    ctx.fillStyle = b.textColor;
+    ctx.font = `bold ${b.fontSize}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2);
+  }
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// ============================================================
+//  INIT LEVEL
+// ============================================================
+function initLevel(lv) {
+  currentLevel = lv;
+  passengersPickedUp = 0;
+  passengersNeeded = getPassengersNeeded(lv);
+
+  mapW = 2400 + lv * 100;
+  mapH = 2400 + lv * 100;
+
+  trainHead = { x: mapW / 2, y: mapH / 2, angle: -Math.PI / 2 };
+  pathHistory = [];
+  for (let i = 0; i < 500; i++) pathHistory.push({ x: trainHead.x, y: trainHead.y + i * 0.5 });
+  bodySegments = [0]; // start with 1 carriage
+  isDragging = false;
+  smokeParticles = [];
+
+  generateEnvironment(lv);
+  generatePassengers(lv);
+}
+
+// ============================================================
+//  ENVIRONMENT GENERATION
+// ============================================================
+function generateEnvironment(lv) {
+  stations = []; houses = []; trees = []; roads = []; movingCars = []; crossings = []; bridges = []; basketballCourts = [];
+
+  // Stations (2-4)
+  let stCount = Math.min(4, 2 + Math.floor(lv / 5));
+  for (let i = 0; i < stCount; i++) {
+    stations.push({ x: 200 + Math.random() * (mapW - 400), y: 200 + Math.random() * (mapH - 400), w: 120, h: 80 });
+  }
+
+  // Roads (some horizontal, some vertical)
+  let roadCount = 3 + Math.floor(lv / 3);
+  for (let i = 0; i < roadCount; i++) {
+    let horiz = Math.random() > 0.5;
+    if (horiz) {
+      let y = 100 + Math.random() * (mapH - 200);
+      roads.push({ x1: 0, y1: y, x2: mapW, y2: y, horiz: true });
+    } else {
+      let x = 100 + Math.random() * (mapW - 200);
+      roads.push({ x1: x, y1: 0, x2: x, y2: mapH, horiz: false });
+    }
+  }
+
+  // Moving cars
+  let carCount = 2 + Math.floor(lv / 2);
+  for (let i = 0; i < Math.min(carCount, roads.length * 2); i++) {
+    let road = roads[i % roads.length];
+    let speed = 1 + Math.random() * 2;
+    let colors = ['#E74C3C', '#3498DB', '#F1C40F', '#2ECC71', '#9B59B6', '#fff'];
+    if (road.horiz) {
+      movingCars.push({ x: Math.random() * mapW, y: road.y1 - 8, speed: Math.random() > 0.5 ? speed : -speed, horiz: true, color: colors[Math.floor(Math.random() * colors.length)] });
+    } else {
+      movingCars.push({ x: road.x1 - 8, y: Math.random() * mapH, speed: Math.random() > 0.5 ? speed : -speed, horiz: false, color: colors[Math.floor(Math.random() * colors.length)] });
+    }
+  }
+
+  // Crossings (where roads intersect)
+  for (let i = 0; i < roads.length; i++) {
+    for (let j = i + 1; j < roads.length; j++) {
+      if (roads[i].horiz !== roads[j].horiz) {
+        let cx = roads[i].horiz ? roads[j].x1 : roads[i].x1;
+        let cy = roads[i].horiz ? roads[i].y1 : roads[j].y1;
+        crossings.push({ x: cx, y: cy });
+      }
+    }
+  }
+
+  // Houses
+  let houseCount = 8 + lv * 2;
+  for (let i = 0; i < houseCount; i++) {
+    houses.push({
+      x: 100 + Math.random() * (mapW - 200), y: 100 + Math.random() * (mapH - 200),
+      w: 40 + Math.random() * 30, h: 40 + Math.random() * 20,
+      color: ['#E8D5B7', '#D4A574', '#C9B8A0', '#F0E0C0'][Math.floor(Math.random() * 4)],
+      roofColor: ['#8B4513', '#A0522D', '#CD853F', '#C0392B'][Math.floor(Math.random() * 4)]
+    });
+  }
+
+  // Trees
+  let treeCount = 30 + lv * 5;
+  for (let i = 0; i < treeCount; i++) {
+    trees.push({ x: Math.random() * mapW, y: Math.random() * mapH, r: 8 + Math.random() * 12, shade: Math.random() * 0.3 });
+  }
+
+  // Bridges (1-2)
+  let bridgeCount = Math.min(2, Math.floor(lv / 4));
+  for (let i = 0; i < bridgeCount; i++) {
+    bridges.push({
+      x: 300 + Math.random() * (mapW - 600), y: 300 + Math.random() * (mapH - 600),
+      w: 160, h: 50
+    });
+  }
+
+  // Basketball courts
+  if (lv >= 2) {
+    let courtCount = Math.min(2, Math.floor(lv / 5) + 1);
+    for (let i = 0; i < courtCount; i++) {
+      basketballCourts.push({ x: 200 + Math.random() * (mapW - 400), y: 200 + Math.random() * (mapH - 400) });
+    }
+  }
+}
+
+// ============================================================
+//  PASSENGERS
+// ============================================================
+function generatePassengers(lv) {
+  passengers = [];
+  let count = passengersNeeded + 5 + Math.floor(lv / 2); // a few extra
+  for (let i = 0; i < count; i++) {
+    let nearStation = Math.random() < 0.5 && stations.length > 0;
+    let px, py;
+    if (nearStation) {
+      let st = stations[Math.floor(Math.random() * stations.length)];
+      px = st.x + Math.random() * st.w;
+      py = st.y - 30 - Math.random() * 60;
+    } else {
+      px = 100 + Math.random() * (mapW - 200);
+      py = 100 + Math.random() * (mapH - 200);
+    }
+    passengers.push({
+      x: px, y: py,
+      vx: (Math.random() - 0.5) * 0.6,
+      vy: (Math.random() - 0.5) * 0.6,
+      pickedUp: false,
+      female: Math.random() > 0.5,
+      walkTimer: 0,
+      walkDuration: 60 + Math.random() * 120,
+      emoji: '😐',
+      arrowPhase: Math.random() * Math.PI * 2
+    });
+  }
+}
+
+// ============================================================
+//  DRAWING HELPERS
+// ============================================================
+function drawGrass() {
+  ctx.fillStyle = '#4CAF50';
+  ctx.fillRect(0, 0, W(), H());
+  // subtle pattern
+  ctx.fillStyle = 'rgba(0,0,0,0.03)';
+  let ox = camera.x % 40, oy = camera.y % 40;
+  for (let x = -40 - ox; x < W() + 40; x += 40) {
+    for (let y = -40 - oy; y < H() + 40; y += 40) {
+      if ((Math.floor((x + ox) / 40) + Math.floor((y + oy) / 40)) % 2 === 0)
+        ctx.fillRect(x, y, 40, 40);
+    }
+  }
+}
+
+function toScreen(wx, wy) {
+  return { x: wx - camera.x, y: wy - camera.y };
+}
+
+function drawRoads() {
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 36;
+  for (let r of roads) {
+    let a = toScreen(r.x1, r.y1), b = toScreen(r.x2, r.y2);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+  // lane markings
+  ctx.strokeStyle = '#FFD700';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([15, 15]);
+  for (let r of roads) {
+    let a = toScreen(r.x1, r.y1), b = toScreen(r.x2, r.y2);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+}
+
+function drawCrossings() {
+  for (let c of crossings) {
+    let s = toScreen(c.x, c.y);
+    // striped crossing
+    ctx.fillStyle = '#fff';
+    for (let i = -3; i <= 3; i++) {
+      ctx.fillRect(s.x - 18, s.y + i * 8 - 2, 36, 4);
+    }
+  }
+}
+
+function drawStations() {
+  for (let st of stations) {
+    let s = toScreen(st.x, st.y);
+    // platform
+    ctx.fillStyle = '#B0BEC5';
+    ctx.fillRect(s.x, s.y, st.w, st.h);
+    ctx.strokeStyle = '#607D8B';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(s.x, s.y, st.w, st.h);
+    // roof
+    ctx.fillStyle = '#37474F';
+    ctx.fillRect(s.x + 10, s.y - 10, st.w - 20, 15);
+    // sign
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 10px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('STATION', s.x + st.w / 2, s.y + st.h / 2 + 4);
+  }
+}
+
+function drawHouses() {
+  for (let h of houses) {
+    let s = toScreen(h.x, h.y);
+    // wall
+    ctx.fillStyle = h.color;
+    ctx.fillRect(s.x, s.y, h.w, h.h);
+    // roof
+    ctx.fillStyle = h.roofColor;
+    ctx.beginPath();
+    ctx.moveTo(s.x - 5, s.y);
+    ctx.lineTo(s.x + h.w / 2, s.y - 20);
+    ctx.lineTo(s.x + h.w + 5, s.y);
+    ctx.closePath();
+    ctx.fill();
+    // door
+    ctx.fillStyle = '#5D4E37';
+    ctx.fillRect(s.x + h.w / 2 - 5, s.y + h.h - 15, 10, 15);
+    // window
+    ctx.fillStyle = '#AED6F1';
+    ctx.fillRect(s.x + 5, s.y + 5, 10, 10);
+    if (h.w > 50) ctx.fillRect(s.x + h.w - 15, s.y + 5, 10, 10);
+  }
+}
+
+function drawTrees() {
+  for (let t of trees) {
+    let s = toScreen(t.x, t.y);
+    // shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.beginPath(); ctx.ellipse(s.x + 3, s.y + t.r * 0.7, t.r * 0.8, t.r * 0.4, 0, 0, Math.PI * 2); ctx.fill();
+    // trunk
+    ctx.fillStyle = '#795548';
+    ctx.fillRect(s.x - 3, s.y - 2, 6, t.r * 0.7);
+    // foliage
+    let green = `rgb(${40 + t.shade * 60}, ${140 + t.shade * 50}, ${30 + t.shade * 40})`;
+    ctx.fillStyle = green;
+    ctx.beginPath(); ctx.arc(s.x, s.y - t.r * 0.4, t.r, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawBridges() {
+  for (let b of bridges) {
+    let s = toScreen(b.x, b.y);
+    // water
+    ctx.fillStyle = '#5DADE2';
+    ctx.fillRect(s.x - 10, s.y - 5, b.w + 20, b.h + 10);
+    // bridge surface
+    ctx.fillStyle = '#A0522D';
+    ctx.fillRect(s.x, s.y, b.w, b.h);
+    // rails
+    ctx.strokeStyle = '#6D4C41';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(s.x, s.y, b.w, b.h);
+    // planks
+    ctx.strokeStyle = '#8D6E63';
+    ctx.lineWidth = 1;
+    for (let px = s.x + 10; px < s.x + b.w; px += 15) {
+      ctx.beginPath(); ctx.moveTo(px, s.y); ctx.lineTo(px, s.y + b.h); ctx.stroke();
+    }
+  }
+}
+
+function drawBasketballCourts() {
+  for (let c of basketballCourts) {
+    let s = toScreen(c.x, c.y);
+    // court
+    ctx.fillStyle = '#D4A056';
+    ctx.fillRect(s.x, s.y, 100, 60);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(s.x, s.y, 100, 60);
+    // center line
+    ctx.beginPath(); ctx.moveTo(s.x + 50, s.y); ctx.lineTo(s.x + 50, s.y + 60); ctx.stroke();
+    // center circle
+    ctx.beginPath(); ctx.arc(s.x + 50, s.y + 30, 12, 0, Math.PI * 2); ctx.stroke();
+    // hoops
+    ctx.fillStyle = '#E74C3C';
+    ctx.beginPath(); ctx.arc(s.x + 8, s.y + 30, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(s.x + 92, s.y + 30, 5, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawMovingCars() {
+  for (let c of movingCars) {
+    let s = toScreen(c.x, c.y);
+    ctx.fillStyle = c.color;
+    if (c.horiz) {
+      ctx.fillRect(s.x - 12, s.y - 6, 24, 12);
+      // wheels
+      ctx.fillStyle = '#222';
+      ctx.fillRect(s.x - 10, s.y - 8, 5, 3);
+      ctx.fillRect(s.x + 5, s.y - 8, 5, 3);
+      ctx.fillRect(s.x - 10, s.y + 5, 5, 3);
+      ctx.fillRect(s.x + 5, s.y + 5, 5, 3);
+      // windshield
+      ctx.fillStyle = '#AED6F1';
+      let dir = c.speed > 0 ? 1 : -1;
+      ctx.fillRect(s.x + dir * 6, s.y - 4, 5, 8);
+    } else {
+      ctx.fillRect(s.x - 6, s.y - 12, 12, 24);
+      ctx.fillStyle = '#222';
+      ctx.fillRect(s.x - 8, s.y - 10, 3, 5);
+      ctx.fillRect(s.x + 5, s.y - 10, 3, 5);
+      ctx.fillRect(s.x - 8, s.y + 5, 3, 5);
+      ctx.fillRect(s.x + 5, s.y + 5, 3, 5);
+      ctx.fillStyle = '#AED6F1';
+      let dir = c.speed > 0 ? 1 : -1;
+      ctx.fillRect(s.x - 4, s.y + dir * 6, 8, 5);
+    }
+  }
+}
+
+// ============================================================
+//  PASSENGERS DRAWING & UPDATE
+// ============================================================
+function drawPassengers() {
+  let time = Date.now() / 1000;
+  for (let p of passengers) {
+    if (p.pickedUp) continue;
+    let s = toScreen(p.x, p.y);
+
+    // body
+    ctx.fillStyle = p.female ? '#FFB6C1' : '#87CEEB';
+    ctx.fillRect(s.x - 5, s.y - 2, 10, 14);
+
+    // head
+    ctx.fillStyle = '#FFDAB9';
+    ctx.beginPath(); ctx.arc(s.x, s.y - 8, 6, 0, Math.PI * 2); ctx.fill();
+
+    // hair
+    ctx.fillStyle = p.female ? '#8B4513' : '#333';
+    if (p.female) {
+      // longer hair
+      ctx.beginPath(); ctx.arc(s.x, s.y - 10, 6, Math.PI, Math.PI * 2); ctx.fill();
+      ctx.fillRect(s.x - 6, s.y - 10, 3, 10);
+      ctx.fillRect(s.x + 3, s.y - 10, 3, 10);
+    } else {
+      ctx.beginPath(); ctx.arc(s.x, s.y - 10, 6, Math.PI + 0.3, -0.3); ctx.fill();
+    }
+
+    // legs
+    ctx.fillStyle = '#555';
+    ctx.fillRect(s.x - 4, s.y + 12, 3, 6);
+    ctx.fillRect(s.x + 1, s.y + 12, 3, 6);
+
+    // emoji + arrow
+    ctx.font = '14px Arial';
+    ctx.textAlign = 'center';
+    let bounce = Math.sin(time * 3 + p.arrowPhase) * 3;
+    ctx.fillText(p.emoji, s.x, s.y - 22 + bounce);
+
+    // arrow pointing down
+    ctx.fillStyle = '#FF5722';
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y - 14);
+    ctx.lineTo(s.x - 4, s.y - 18 + bounce);
+    ctx.lineTo(s.x + 4, s.y - 18 + bounce);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+function updatePassengers(dt) {
+  for (let p of passengers) {
+    if (p.pickedUp) continue;
+    p.walkTimer += dt;
+    if (p.walkTimer > p.walkDuration) {
+      p.walkTimer = 0;
+      p.walkDuration = 60 + Math.random() * 120;
+      p.vx = (Math.random() - 0.5) * 0.6;
+      p.vy = (Math.random() - 0.5) * 0.6;
+    }
+    p.x += p.vx;
+    p.y += p.vy;
+    // Clamp
+    p.x = Math.max(20, Math.min(mapW - 20, p.x));
+    p.y = Math.max(20, Math.min(mapH - 20, p.y));
+
+    // Check pickup (near train head)
+    let dx = p.x - trainHead.x, dy = p.y - trainHead.y;
+    if (dx * dx + dy * dy < 30 * 30) {
+      p.pickedUp = true;
+      p.emoji = '😄';
+      passengersPickedUp++;
+      coins += 50;
+      // add a carriage
+      bodySegments.push(bodySegments.length);
+    }
+  }
+}
+
+// ============================================================
+//  TRAIN DRAWING & UPDATE
+// ============================================================
+function drawTrain() {
+  let tr = TRAINS[selectedTrain];
+
+  // Draw body segments (from tail to head so head is on top)
+  for (let i = bodySegments.length - 1; i >= 0; i--) {
+    let distAlongPath = (i + 1) * segmentSpacing;
+    let pos = getPointOnPath(distAlongPath);
+    if (!pos) continue;
+    let nextPos = getPointOnPath(distAlongPath + 5);
+    let angle = nextPos ? Math.atan2(pos.y - nextPos.y, pos.x - nextPos.x) : trainHead.angle;
+
+    let s = toScreen(pos.x, pos.y);
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.rotate(angle);
+    // carriage body
+    ctx.fillStyle = tr.bodyColor;
+    ctx.fillRect(-16, -8, 32, 16);
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(-16, -8, 32, 16);
+    // roof line
+    ctx.fillStyle = tr.roofColor;
+    ctx.fillRect(-14, -3, 28, 6);
+    // windows
+    ctx.fillStyle = '#AED6F1';
+    ctx.fillRect(-12, -6, 6, 4);
+    ctx.fillRect(-2, -6, 6, 4);
+    ctx.fillRect(8, -6, 6, 4);
+    // wheels
+    ctx.fillStyle = '#333';
+    ctx.fillRect(-14, -10, 5, 3);
+    ctx.fillRect(9, -10, 5, 3);
+    ctx.fillRect(-14, 7, 5, 3);
+    ctx.fillRect(9, 7, 5, 3);
+    // coupler
+    ctx.fillStyle = '#666';
+    ctx.fillRect(-19, -2, 4, 4);
+    ctx.restore();
+  }
+
+  // Draw head
+  let s = toScreen(trainHead.x, trainHead.y);
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.rotate(trainHead.angle);
+  // locomotive body
+  ctx.fillStyle = tr.headColor;
+  ctx.fillRect(-18, -10, 36, 20);
+  ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(-18, -10, 36, 20);
+  // cabin
+  ctx.fillStyle = tr.roofColor;
+  ctx.fillRect(-16, -7, 14, 14);
+  // front
+  ctx.fillStyle = '#DDD';
+  ctx.fillRect(14, -6, 5, 12);
+  // chimney (steam train only)
+  if (tr.smoke) {
+    ctx.fillStyle = '#222';
+    ctx.fillRect(8, -15, 6, 8);
+  }
+  // windshield
+  ctx.fillStyle = '#AED6F1';
+  ctx.fillRect(2, -6, 10, 12);
+  // headlight
+  ctx.fillStyle = '#FFD700';
+  ctx.beginPath(); ctx.arc(18, 0, 3, 0, Math.PI * 2); ctx.fill();
+  // wheels
+  ctx.fillStyle = '#333';
+  ctx.fillRect(-16, -12, 6, 3);
+  ctx.fillRect(10, -12, 6, 3);
+  ctx.fillRect(-16, 9, 6, 3);
+  ctx.fillRect(10, 9, 6, 3);
+
+  ctx.restore();
+}
+
+function updateTrain(dt) {
+  if (isDragging) {
+    let dx = dragTarget.x - trainHead.x;
+    let dy = dragTarget.y - trainHead.y;
+    let dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist > 5) {
+      let targetAngle = Math.atan2(dy, dx);
+      trainHead.angle = targetAngle;
+      let step = Math.min(trainSpeed, dist);
+      trainHead.x += (dx / dist) * step;
+      trainHead.y += (dy / dist) * step;
+
+      // Clamp to map
+      trainHead.x = Math.max(20, Math.min(mapW - 20, trainHead.x));
+      trainHead.y = Math.max(20, Math.min(mapH - 20, trainHead.y));
+
+      // Record path
+      pathHistory.unshift({ x: trainHead.x, y: trainHead.y });
+      if (pathHistory.length > 5000) pathHistory.pop();
+
+      // Smoke
+      if (TRAINS[selectedTrain].smoke) {
+        for (let i = 0; i < 2; i++) {
+          smokeParticles.push({
+            x: trainHead.x - Math.cos(trainHead.angle) * 12 + (Math.random() - 0.5) * 5,
+            y: trainHead.y - Math.sin(trainHead.angle) * 12 + (Math.random() - 0.5) * 5,
+            life: 60, maxLife: 60,
+            vx: (Math.random() - 0.5) * 0.5 - Math.cos(trainHead.angle) * 0.3,
+            vy: (Math.random() - 0.5) * 0.5 - Math.sin(trainHead.angle) * 0.3 - 0.3,
+            r: 4 + Math.random() * 3
+          });
+        }
+      }
+    }
+  }
+  // Collision: head vs body segments
+  for (let i = 0; i < bodySegments.length; i++) {
+    let distAlongPath = (i + 1) * segmentSpacing;
+    let pos = getPointOnPath(distAlongPath);
+    if (!pos) continue;
+    // skip first segment (too close)
+    if (i < 2) continue;
+    let dx = trainHead.x - pos.x, dy = trainHead.y - pos.y;
+    if (dx * dx + dy * dy < 14 * 14) {
+      state = STATE.GAMEOVER;
+      return;
+    }
+  }
+}
+
+function getPointOnPath(dist) {
+  let accumulated = 0;
+  for (let i = 0; i < pathHistory.length - 1; i++) {
+    let dx = pathHistory[i + 1].x - pathHistory[i].x;
+    let dy = pathHistory[i + 1].y - pathHistory[i].y;
+    let segLen = Math.sqrt(dx * dx + dy * dy);
+    if (accumulated + segLen >= dist) {
+      let t = (dist - accumulated) / segLen;
+      return {
+        x: pathHistory[i].x + dx * t,
+        y: pathHistory[i].y + dy * t
+      };
+    }
+    accumulated += segLen;
+  }
+  return pathHistory[pathHistory.length - 1] || { x: trainHead.x, y: trainHead.y };
+}
+
+// ============================================================
+//  SMOKE
+// ============================================================
+function updateSmoke() {
+  for (let i = smokeParticles.length - 1; i >= 0; i--) {
+    let p = smokeParticles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.life--;
+    p.r += 0.1;
+    if (p.life <= 0) smokeParticles.splice(i, 1);
+  }
+}
+
+function drawSmoke() {
+  for (let p of smokeParticles) {
+    let s = toScreen(p.x, p.y);
+    let alpha = (p.life / p.maxLife) * 0.5;
+    ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+    ctx.beginPath(); ctx.arc(s.x, s.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+// ============================================================
+//  MOVING CARS UPDATE
+// ============================================================
+function updateCars() {
+  for (let c of movingCars) {
+    if (c.horiz) {
+      c.x += c.speed;
+      if (c.x > mapW + 30) c.x = -30;
+      if (c.x < -30) c.x = mapW + 30;
+    } else {
+      c.y += c.speed;
+      if (c.y > mapH + 30) c.y = -30;
+      if (c.y < -30) c.y = mapH + 30;
+    }
+  }
+}
+
+// ============================================================
+//  HUD
+// ============================================================
+function drawHUD() {
+  let pad = 15;
+  // Background bar
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(0, 0, W(), 48);
+
+  ctx.font = 'bold 16px Arial';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+
+  // Level
+  ctx.fillStyle = '#FFD700';
+  ctx.fillText(`Lv ${currentLevel}`, pad, 24);
+
+  // Passengers
+  ctx.fillStyle = '#fff';
+  ctx.fillText(`🧑 ${passengersPickedUp} / ${passengersNeeded}`, pad + 70, 24);
+
+  // Coins
+  ctx.fillStyle = '#F1C40F';
+  ctx.fillText(`💰 ${coins}`, pad + 210, 24);
+
+  // Train name
+  ctx.fillStyle = '#ccc';
+  ctx.font = '13px Arial';
+  ctx.fillText(`🚂 ${TRAINS[selectedTrain].name}`, pad + 320, 24);
+}
+
+// ============================================================
+//  CAMERA
+// ============================================================
+function updateCamera() {
+  camera.x = trainHead.x - W() / 2;
+  camera.y = trainHead.y - H() / 2;
+}
+
+// ============================================================
+//  SCREENS
+// ============================================================
+
+// Start screen
+function drawStartScreen() {
+  ctx.fillStyle = '#2C3E50';
+  ctx.fillRect(0, 0, W(), H());
+
+  // stars
+  ctx.fillStyle = '#fff';
+  let seed = 42;
+  for (let i = 0; i < 60; i++) {
+    seed = (seed * 16807 + 7) % 2147483647;
+    let sx = (seed % W());
+    seed = (seed * 16807 + 7) % 2147483647;
+    let sy = (seed % (H() * 0.5));
+    ctx.beginPath(); ctx.arc(sx, sy, 1 + Math.random(), 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Title
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${Math.min(48, W() * 0.07)}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText("Let's play The train game", W() / 2, H() * 0.22);
+
+  // Steam train illustration
+  let cx = W() / 2, cy = H() * 0.48;
+  // tracks
+  ctx.strokeStyle = '#795548';
+  ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(cx - 160, cy + 35); ctx.lineTo(cx + 160, cy + 35); ctx.stroke();
+  ctx.lineWidth = 2;
+  for (let i = -150; i <= 150; i += 20) {
+    ctx.beginPath(); ctx.moveTo(cx + i, cy + 30); ctx.lineTo(cx + i, cy + 40); ctx.stroke();
+  }
+  // locomotive body
+  ctx.fillStyle = '#333';
+  ctx.fillRect(cx - 50, cy - 20, 80, 50);
+  // cabin
+  ctx.fillStyle = '#C0392B';
+  ctx.fillRect(cx - 50, cy - 40, 35, 25);
+  // chimney
+  ctx.fillStyle = '#222';
+  ctx.fillRect(cx + 10, cy - 50, 12, 30);
+  // steam
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  let t = Date.now() / 500;
+  for (let i = 0; i < 5; i++) {
+    ctx.beginPath();
+    ctx.arc(cx + 16 + Math.sin(t + i) * 8, cy - 55 - i * 12, 8 + i * 3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // wheels
+  ctx.fillStyle = '#555';
+  ctx.beginPath(); ctx.arc(cx - 30, cy + 30, 12, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx + 10, cy + 30, 12, 0, Math.PI * 2); ctx.fill();
+  // headlight
+  ctx.fillStyle = '#FFD700';
+  ctx.beginPath(); ctx.arc(cx + 30, cy + 5, 5, 0, Math.PI * 2); ctx.fill();
+  // window
+  ctx.fillStyle = '#AED6F1';
+  ctx.fillRect(cx - 45, cy - 35, 18, 14);
+  // carriage
+  ctx.fillStyle = '#555';
+  ctx.fillRect(cx - 130, cy - 15, 70, 45);
+  ctx.fillStyle = '#AED6F1';
+  ctx.fillRect(cx - 120, cy - 8, 12, 10);
+  ctx.fillRect(cx - 100, cy - 8, 12, 10);
+  ctx.fillRect(cx - 80, cy - 8, 12, 10);
+  ctx.fillStyle = '#444';
+  ctx.beginPath(); ctx.arc(cx - 110, cy + 30, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx - 80, cy + 30, 10, 0, Math.PI * 2); ctx.fill();
+
+  // subtitle
+  ctx.fillStyle = '#BDC3C7';
+  ctx.font = '16px Arial';
+  ctx.fillText('Drag the train to pick up passengers!', W() / 2, H() * 0.68);
+}
+
+function drawLoadingScreen() {
+  ctx.fillStyle = '#27AE60';
+  ctx.fillRect(0, 0, W(), H());
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${Math.min(36, W() * 0.05)}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  let dots = '.'.repeat(Math.floor(Date.now() / 400) % 4);
+  ctx.fillText(`Loading${dots}`, W() / 2, H() / 2 - 20);
+
+  // progress bar
+  let bw = 200, bh = 16;
+  let progress = Math.min(1, loadTimer / 90);
+  ctx.fillStyle = 'rgba(255,255,255,0.3)';
+  ctx.fillRect(W() / 2 - bw / 2, H() / 2 + 20, bw, bh);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(W() / 2 - bw / 2, H() / 2 + 20, bw * progress, bh);
+}
+
+function drawGameOverScreen() {
+  // Draw frozen game underneath
+  drawPlayScene();
+
+  // Overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, W(), H());
+
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${Math.min(64, W() * 0.09)}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('U crash', W() / 2, H() / 2 - 40);
+
+  ctx.font = `${Math.min(28, W() * 0.04)}px Arial`;
+  ctx.fillStyle = '#F1948A';
+  ctx.fillText('level failed', W() / 2, H() / 2 + 10);
+
+  ctx.fillStyle = '#BDC3C7';
+  ctx.font = '18px Arial';
+  ctx.fillText(`Coins: ${coins} | Passengers: ${passengersPickedUp}`, W() / 2, H() / 2 + 50);
+}
+
+function drawVictoryScreen() {
+  ctx.fillStyle = '#1A237E';
+  ctx.fillRect(0, 0, W(), H());
+
+  // Confetti
+  let t = Date.now() / 100;
+  for (let i = 0; i < 60; i++) {
+    let colors = ['#E74C3C', '#F1C40F', '#2ECC71', '#3498DB', '#9B59B6', '#FF9800'];
+    ctx.fillStyle = colors[i % colors.length];
+    let x = ((i * 137.5 + t * (i % 5 + 1)) % W());
+    let y = ((i * 97.3 + t * (i % 3 + 2)) % H());
+    ctx.fillRect(x, y, 8, 8);
+  }
+
+  ctx.fillStyle = '#FFD700';
+  ctx.font = `bold ${Math.min(72, W() * 0.1)}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('🎉 All clear! 🎉', W() / 2, H() / 2 - 40);
+
+  ctx.fillStyle = '#fff';
+  ctx.font = '24px Arial';
+  ctx.fillText(`Total Coins: ${coins}`, W() / 2, H() / 2 + 20);
+}
+
+// Shop / Upgrade screen
+function drawShopScreen() {
+  ctx.fillStyle = 'rgba(0,0,0,0.8)';
+  ctx.fillRect(0, 0, W(), H());
+
+  ctx.fillStyle = '#FFD700';
+  ctx.font = `bold ${Math.min(36, W() * 0.05)}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.fillText('🚂 Upgrade Train', W() / 2, 50);
+
+  ctx.fillStyle = '#fff';
+  ctx.font = '18px Arial';
+  ctx.fillText(`Your coins: 💰 ${coins}`, W() / 2, 85);
+
+  let startY = 120;
+  let cardH = 55;
+  for (let i = 0; i < TRAINS.length; i++) {
+    let tr = TRAINS[i];
+    let y = startY + i * (cardH + 10);
+    let isOwned = ownedTrains[i];
+    let isSelected = selectedTrain === i;
+    let canBuy = !isOwned && coins >= tr.cost;
+
+    // card bg
+    ctx.fillStyle = isSelected ? 'rgba(255,215,0,0.25)' : 'rgba(255,255,255,0.1)';
+    roundRect(ctx, W() / 2 - 160, y, 320, cardH, 8);
+    ctx.fill();
+    if (isSelected) {
+      ctx.strokeStyle = '#FFD700';
+      ctx.lineWidth = 2;
+      roundRect(ctx, W() / 2 - 160, y, 320, cardH, 8);
+      ctx.stroke();
+    }
+
+    // color swatch
+    ctx.fillStyle = tr.headColor;
+    ctx.fillRect(W() / 2 - 145, y + 12, 30, 30);
+
+    // name
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 16px Arial';
+    ctx.textAlign = 'left';
+    ctx.fillText(tr.name, W() / 2 - 105, y + 22);
+
+    // status
+    ctx.font = '13px Arial';
+    if (isOwned && isSelected) {
+      ctx.fillStyle = '#2ECC71';
+      ctx.fillText('✅ EQUIPPED', W() / 2 - 105, y + 42);
+    } else if (isOwned) {
+      ctx.fillStyle = '#3498DB';
+      ctx.fillText('OWNED — tap to equip', W() / 2 - 105, y + 42);
+    } else {
+      ctx.fillStyle = canBuy ? '#F1C40F' : '#E74C3C';
+      ctx.fillText(`💰 ${tr.cost}${canBuy ? ' — tap to buy' : ' — not enough'}`, W() / 2 - 105, y + 42);
+    }
+  }
+  ctx.textAlign = 'center';
+}
+
+function handleShopClick(cx, cy) {
+  let startY = 120;
+  let cardH = 55;
+  for (let i = 0; i < TRAINS.length; i++) {
+    let y = startY + i * (cardH + 10);
+    if (cx >= W() / 2 - 160 && cx <= W() / 2 + 160 && cy >= y && cy <= y + cardH) {
+      if (ownedTrains[i]) {
+        selectedTrain = i;
+      } else if (coins >= TRAINS[i].cost) {
+        coins -= TRAINS[i].cost;
+        ownedTrains[i] = true;
+        selectedTrain = i;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+// Level select
+function drawLevelSelect() {
+  ctx.fillStyle = 'rgba(0,0,0,0.85)';
+  ctx.fillRect(0, 0, W(), H());
+
+  ctx.fillStyle = '#FFD700';
+  ctx.font = `bold ${Math.min(32, W() * 0.045)}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.fillText('Select Level', W() / 2, 50);
+
+  let cols = 7, cellW = 50, cellH = 50, gap = 10;
+  let gridW = cols * (cellW + gap) - gap;
+  let startX = (W() - gridW) / 2;
+  let startY = 90;
+
+  for (let i = 0; i < maxLevel; i++) {
+    let col = i % cols, row = Math.floor(i / cols);
+    let x = startX + col * (cellW + gap);
+    let y = startY + row * (cellH + gap);
+    let lv = i + 1;
+    let unlocked = lv <= highestUnlocked;
+
+    ctx.fillStyle = unlocked ? (lv === currentLevel ? '#FFD700' : '#2ECC71') : '#555';
+    roundRect(ctx, x, y, cellW, cellH, 6);
+    ctx.fill();
+
+    ctx.fillStyle = unlocked ? '#fff' : '#888';
+    ctx.font = 'bold 18px Arial';
+    ctx.fillText(lv, x + cellW / 2, y + cellH / 2 + 1);
+
+    if (unlocked) {
+      ctx.font = '9px Arial';
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.fillText(`${getPassengersNeeded(lv)}🧑`, x + cellW / 2, y + cellH - 6);
+    }
+  }
+}
+
+function handleLevelSelectClick(cx, cy) {
+  let cols = 7, cellW = 50, cellH = 50, gap = 10;
+  let gridW = cols * (cellW + gap) - gap;
+  let startX = (W() - gridW) / 2;
+  let startY = 90;
+
+  for (let i = 0; i < maxLevel; i++) {
+    let col = i % cols, row = Math.floor(i / cols);
+    let x = startX + col * (cellW + gap);
+    let y = startY + row * (cellH + gap);
+    let lv = i + 1;
+    if (lv <= highestUnlocked && cx >= x && cx <= x + cellW && cy >= y && cy <= y + cellH) {
+      initLevel(lv);
+      state = STATE.PLAY;
+      return true;
+    }
+  }
+  return false;
+}
+
+// ============================================================
+//  PLAY SCENE (combined draw)
+// ============================================================
+function drawPlayScene() {
+  drawGrass();
+  drawRoads();
+  drawCrossings();
+  drawBridges();
+  drawBasketballCourts();
+  drawHouses();
+  drawStations();
+  drawTrees();
+  drawMovingCars();
+  drawPassengers();
+  drawSmoke();
+  drawTrain();
+  drawHUD();
+}
+
+// ============================================================
+//  MAIN CLICK HANDLER (override)
+// ============================================================
+function handleClick(cx, cy) {
+  if (state === STATE.SHOP) {
+    handleShopClick(cx, cy);
+    return;
+  }
+  if (state === STATE.LEVELSELECT) {
+    handleLevelSelectClick(cx, cy);
+    return;
+  }
+  for (let b of buttons) {
+    if (!b.visible) continue;
+    if (cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) {
+      b.cb();
+      return;
+    }
+  }
+}
+
+// ============================================================
+//  MAIN LOOP
+// ============================================================
+let lastTime = 0;
+function gameLoop(timestamp) {
+  let dt = Math.min((timestamp - lastTime) / 16.67, 3); // normalized to ~60fps
+  lastTime = timestamp;
+
+  buttons = [];
+
+  switch (state) {
+    case STATE.START:
+      drawStartScreen();
+      addButton('▶  Start', W() / 2 - 75, H() * 0.78, 150, 50, () => {
+        state = STATE.LOADING;
+        loadTimer = 0;
+      }, { color: '#E74C3C', fontSize: 22 });
+      break;
+
+    case STATE.LOADING:
+      loadTimer += dt;
+      drawLoadingScreen();
+      if (loadTimer > 90) { // ~1.5 seconds at 60fps
+        initLevel(currentLevel);
+        state = STATE.PLAY;
+      }
+      break;
+
+    case STATE.PLAY:
+      updateTrain(dt);
+      if (state === STATE.GAMEOVER) break; // collision happened
+      updatePassengers(dt);
+      updateSmoke();
+      updateCars();
+      updateCamera();
+      drawPlayScene();
+
+      // Check level complete
+      if (passengersPickedUp >= passengersNeeded) {
+        if (currentLevel >= maxLevel) {
+          state = STATE.VICTORY;
+        } else {
+          highestUnlocked = Math.max(highestUnlocked, currentLevel + 1);
+          currentLevel++;
+          initLevel(currentLevel);
+        }
+      }
+
+      // Upgrade button
+      let allOwned = ownedTrains.every(o => o);
+      addButton(allOwned ? '🚂 MAX' : '🚂 Upgrade', W() - 130, 58, 120, 36, () => {
+        if (!allOwned) state = STATE.SHOP;
+      }, { color: allOwned ? '#555' : '#8E44AD', fontSize: 14, id: 'upgrade' });
+
+      // Skip button (not on level 1)
+      if (currentLevel > 1 || highestUnlocked > 1) {
+        addButton('Skip ⏭', W() - 75, H() - 45, 65, 30, () => {
+          state = STATE.LEVELSELECT;
+        }, { color: 'rgba(100,100,100,0.7)', fontSize: 12, id: 'skip' });
+      }
+      break;
+
+    case STATE.GAMEOVER:
+      drawGameOverScreen();
+      addButton('🔄 Recovery', W() / 2 - 75, H() / 2 + 90, 150, 50, () => {
+        initLevel(currentLevel);
+        state = STATE.PLAY;
+      }, { color: '#E74C3C', fontSize: 20 });
+      break;
+
+    case STATE.VICTORY:
+      drawVictoryScreen();
+      addButton('🔄 Play Again', W() / 2 - 85, H() / 2 + 70, 170, 50, () => {
+        coins = 0;
+        currentLevel = 1;
+        highestUnlocked = 1;
+        ownedTrains = [true, false, false, false, false, false];
+        selectedTrain = 0;
+        state = STATE.LOADING;
+        loadTimer = 0;
+      }, { color: '#27AE60', fontSize: 20 });
+      break;
+
+    case STATE.SHOP:
+      drawPlayScene();
+      drawShopScreen();
+      addButton('✕ Close', W() / 2 - 50, H() - 70, 100, 40, () => { state = STATE.PLAY; }, { color: '#E74C3C', fontSize: 16 });
+      break;
+
+    case STATE.LEVELSELECT:
+      drawLevelSelect();
+      addButton('✕ Back', W() / 2 - 50, H() - 70, 100, 40, () => { state = STATE.PLAY; }, { color: '#E74C3C', fontSize: 16 });
+      break;
+  }
+
+  drawButtons();
+  requestAnimationFrame(gameLoop);
+}
+
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>
