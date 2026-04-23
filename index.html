@@ -1103,12 +1103,10 @@ function drawPlayScene() {
 // ============================================================
 function handleClick(cx, cy) {
   if (state === STATE.SHOP) {
-    handleShopClick(cx, cy);
-    return;
+    if (handleShopClick(cx, cy)) return;
   }
   if (state === STATE.LEVELSELECT) {
-    handleLevelSelectClick(cx, cy);
-    return;
+    if (handleLevelSelectClick(cx, cy)) return;
   }
   for (let b of buttons) {
     if (!b.visible) continue;
